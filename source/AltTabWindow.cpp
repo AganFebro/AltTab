@@ -441,15 +441,17 @@ HWND ShowAltTabWindow(HWND& hAltTabWnd, int direction) {
         // We need this to set the AltTab window active when it is brought to the foreground
         g_hFGWnd = GetForegroundWindow();
         if (!IsHungAppWindowEx(g_hFGWnd)) {
-            g_idThreadAttachTo = g_hFGWnd ? GetWindowThreadProcessId(g_hFGWnd, nullptr) : 0;
-            if (g_idThreadAttachTo) {
-                AttachThreadInput(GetCurrentThreadId(), g_idThreadAttachTo, TRUE);
-            }
+            const DWORD foregroundThread = g_hFGWnd ? GetWindowThreadProcessId(g_hFGWnd, nullptr) : 0;
+            if (foregroundThread && foregroundThread != GetCurrentThreadId()
+                && AttachThreadInput(GetCurrentThreadId(), foregroundThread, TRUE))
+                g_idThreadAttachTo = foregroundThread;
         }
 
         hAltTabWnd = CreateAltTabWindow();
-        if (!hAltTabWnd)
+        if (!hAltTabWnd) {
+            DestroyAltTabWindow();
             return nullptr;
+        }
         created = true;
     }
 
@@ -1213,7 +1215,7 @@ LRESULT CALLBACK SearchStringSubclassProc(
         const wchar_t ch = (wchar_t)wParam;
         // Handle character input for search functionality
         // TODO: I don't see how a "backtick" event gets here -- I think this check can be removed
-        if (!(wParam == g_Settings.HKBacktickKey || ch == VK_TAB || ch == VK_DELETE || ch == VK_SPACE || ch == '\0')) {
+        if (!(wParam == g_Settings.HKBacktickKey || ch == VK_TAB || ch == VK_DELETE || ch == '\0')) {
             // Let the default handler process the character input
             LRESULT result = DefSubclassProc(hWnd, uMsg, wParam, lParam);
 
@@ -1417,9 +1419,8 @@ INT_PTR CALLBACK AltTabWindowProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lP
 }
 
 bool IsInvisibleWin10BackgroundAppWindow(HWND hWnd) {
-    BOOL isCloaked;
-    DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, &isCloaked, sizeof(BOOL));
-    return isCloaked;
+    BOOL isCloaked = FALSE;
+    return SUCCEEDED(DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, &isCloaked, sizeof(isCloaked))) && isCloaked;
 }
 
 /**
@@ -2530,7 +2531,7 @@ INT_PTR CALLBACK ATAboutDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM l
  * \param activate   Input parameter to activate the selected window or not
  */
 void DestroyAltTabWindow(const bool activate) {
-    if (g_hAltTabWnd == nullptr || g_hAltTabIsBeingClosed) {
+    if (g_hAltTabIsBeingClosed) {
         return;
     }
 
@@ -2553,7 +2554,7 @@ void DestroyAltTabWindow(const bool activate) {
     KillTimer(g_hMainWnd, TIMER_CHECK_ALT_KEYUP);
 
     HWND targetWindow = nullptr;
-    if (activate) {
+    if (activate && g_hAltTabWnd) {
         const int selectedInd = ATWListViewGetSelectedItem();
         if (selectedInd >= 0 && selectedInd < static_cast<int>(g_AltTabWindows.size())) {
             targetWindow = g_AltTabWindows[selectedInd].hWnd;
@@ -2565,7 +2566,8 @@ void DestroyAltTabWindow(const bool activate) {
     if (targetWindow && IsWindow(targetWindow) && !IsHungAppWindowEx(targetWindow))
         targetActivated = ActivateWindow(targetWindow);
 
-    DestroyWindow(g_hAltTabWnd);
+    if (g_hAltTabWnd)
+        DestroyWindow(g_hAltTabWnd);
 
     if (g_idThreadAttachTo) {
         AttachThreadInput(GetCurrentThreadId(), g_idThreadAttachTo, FALSE);

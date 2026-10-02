@@ -52,6 +52,18 @@ void CALLBACK CheckAltKeyIsReleased(HWND hWnd, UINT uMsg, UINT_PTR idEvent, DWOR
 int GetCurrentYear();
 
 namespace {
+    bool HasCommandLineArgument(const wchar_t* argument) {
+        int count = 0;
+        LPWSTR* arguments = CommandLineToArgvW(GetCommandLineW(), &count);
+        if (!arguments)
+            return false;
+        bool found = false;
+        for (int index = 1; index < count; ++index)
+            found = found || _wcsicmp(arguments[index], argument) == 0;
+        LocalFree(arguments);
+        return found;
+    }
+
     GeneralSettings GetGeneralSettings() {
         GeneralSettings settings;
         settings.IsProcessElevated = IsProcessElevated();
@@ -60,15 +72,16 @@ namespace {
         return settings;
     }
 
-    void RemoveStartupFromRegistry() {
+    bool RemoveStartupFromRegistry() {
         HKEY hKey;
         LONG result = RegOpenKeyEx(
             HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey);
 
         if (result == ERROR_SUCCESS) {
-            RegDeleteValue(hKey, AT_PRODUCT_NAMEW);
+            result = RegDeleteValue(hKey, AT_PRODUCT_NAMEW);
             RegCloseKey(hKey);
         }
+        return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
     }
 }
 
@@ -89,19 +102,12 @@ wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR
         AT_LOG_ERROR("Failed to set DPI awareness!");
     }
 
-#if 0
-    // Make sure only one instance is running
-    HANDLE hMutex = CreateMutex(nullptr, TRUE, AT_PRODUCT_NAMEW);
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        // Another instance is running, handle it here
-        std::wstring info = std::format(L"Another instance of {} is running!", AT_PRODUCT_NAMEW);
-        MessageBoxW(nullptr, info.c_str(), AT_PRODUCT_NAMEW, MB_OK | MB_ICONEXCLAMATION);
-        if (hMutex != nullptr) {
-            CloseHandle(hMutex);
-        }
+    const std::wstring mutexName = std::wstring(L"Local\\") + AT_PRODUCT_NAMEW + L".SingleInstance";
+    if (!CheckSingleInstance(mutexName, HasCommandLineArgument(L"--relaunch") ? 10000 : 0)) {
+        MessageBoxW(nullptr, L"AltTab is already running, or its single-instance lock could not be acquired.",
+                    AT_PRODUCT_NAMEW, MB_OK | MB_ICONEXCLAMATION);
         return 1;
     }
-#endif // 0
 
 #ifdef _AT_LOGGER
     CreateLogger();
@@ -117,7 +123,8 @@ wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR
     AT_LOG_INFO("  - ProcessID : %d", GetCurrentProcessId());
 
     // Initialize common platform services.
-    InitializeCOM();
+    if (!InitializeCOM())
+        return 1;
 
     // Load GeneralSettings
     g_GeneralSettings = GetGeneralSettings();
@@ -137,20 +144,22 @@ wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR
     // Load settings from AltTabSettings.ini file
     ATLoadSettings();
 
-    // If we're relaunching for elevation, allow it
-    if (g_GeneralSettings.IsProcessElevated && !g_GeneralSettings.IsTaskElevated
-        && wcsstr(GetCommandLineW(), L"--elevated")) {
-        AT_LOG_INFO("Relaunching with elevated privileges (--elevated argument).");
-        g_GeneralSettings.IsTaskElevated = true;
-        if (g_GeneralSettings.IsRunAtStartup) {
-            RunAtStartup(true, true);
-        }
+    const bool enableStartupElevation = HasCommandLineArgument(L"--elevated");
+    const bool disableStartupElevation = HasCommandLineArgument(L"--startup-unelevated");
+    const bool updateStartupElevation =
+        g_GeneralSettings.IsProcessElevated && (enableStartupElevation || disableStartupElevation);
+    if (g_GeneralSettings.IsRunAtStartup
+        && (updateStartupElevation || !IsAutoStartTaskActive())) {
+        const bool highestPrivileges = updateStartupElevation ? enableStartupElevation
+                                                              : g_GeneralSettings.IsProcessElevated;
+        if (!RunAtStartup(true, highestPrivileges))
+            MessageBoxW(
+                g_hMainWnd,
+                L"Could not update the startup task. The previous startup configuration has not been deleted.",
+                AT_PRODUCT_NAMEW,
+                MB_OK | MB_ICONERROR);
+        g_GeneralSettings = GetGeneralSettings();
     }
-
-    // From 2025.1.0.0, we are not going to create a registry key for RunAtStartup.
-    // We always create a task in task scheduler to run AltTab at startup. So, we can simply remove the registry key if
-    // it exists.
-    RemoveStartupFromRegistry();
 
 #if 0
     // Run At Startup
@@ -662,68 +671,44 @@ void TrayContextMenuItemHandler(HWND /*hWnd*/, HMENU hSubMenu, UINT menuItemId) 
         AT_LOG_INFO("ID_TRAYCONTEXTMENU_RUNATSTARTUP");
         UINT checkState = GetCheckState(hSubMenu, menuItemId);
         const bool checked = (checkState == MF_CHECKED);
-        RunAtStartup(!checked, g_GeneralSettings.IsProcessElevated);
-        ToggleCheckState(hSubMenu, menuItemId);
+        if (RunAtStartup(!checked, g_GeneralSettings.IsProcessElevated))
+            ToggleCheckState(hSubMenu, menuItemId);
+        else
+            MessageBoxW(g_hMainWnd, L"Could not change Run at Startup. Check task permissions.", AT_PRODUCT_NAMEW,
+                        MB_OK | MB_ICONERROR);
+        g_GeneralSettings = GetGeneralSettings();
     } break;
 
     case ID_TRAYCONTEXTMENU_RUNASADMIN: {
-        AT_LOG_INFO("ID_TRAYCONTEXTMENU_RUNASADMIN");
         const UINT checkState = GetCheckState(hSubMenu, menuItemId);
         const bool checked = (checkState == MF_CHECKED);
-        AT_LOG_INFO("Run as admin: %d", checked);
-
-        // Check if the current process is elevated
-        // If the current process is elevated, then we don't need to relaunch AltTab with administrator privileges.
-        // if (checked && g_GeneralSettings.IsProcessElevated) {
-        //    AT_LOG_INFO("AltTab is already running with administrator privileges.");
-        //    ShowCustomToolTip(L"AltTab is already running with administrator privileges.", 3000);
-        //    return;
-        //}
-
         const bool isRunAtStartup = IsRunAtStartup();
-        AT_LOG_INFO("IsChecked: %d, Run at startup: %d", checked, isRunAtStartup);
-        if (!checked) {
-            // Also check if `Run at Startup` is enabled. Then, we need to create a task in `Task Scheduler` to run
-            // AltTab at windows log on to run `AltTab` with highest privileges.
-            if (isRunAtStartup) {
-                // If the process is already elevated, no need to relaunch as administrator privileges.
-                if (g_GeneralSettings.IsProcessElevated) {
-                    AT_LOG_INFO("AltTab is already running with administrator privileges.");
-                    DeleteAutoStartTask();
-                    CreateAutoStartTask(true);
-                    return;
-                }
-
-                // Ask user for confirmation to always run as administrator since `Run at Startup` is enabled.
+        if (isRunAtStartup) {
+            if (!g_GeneralSettings.IsProcessElevated) {
                 const int result = MessageBoxW(
-                    nullptr,
-                    L"Do you want to always run AltTab as Administrator since 'Run at Startup' is enabled?\n\n"
-                    L"This will change the AltTab startup task to 'Run with highest privileges' option in Task "
-                    L"Scheduler.\n"
-                    L"Going to relaunch AltTab with admin privileges...",
+                    g_hMainWnd,
+                    checked ? L"Restart with administrator permission to disable elevated startup?\n\n"
+                              L"The restarted session will remain elevated; future startup sessions will not."
+                            : L"Always run AltTab as Administrator at startup?\n\n"
+                              L"AltTab will request permission and restart to save this setting.",
                     AT_PRODUCT_NAMEW,
-                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1);
-                AT_LOG_INFO("Relaunching AltTab as admin, elevated: %d", result);
-                if (result == IDYES) {
-                    RelaunchAsAdminAndExit(true, true);
-                } else {
-                    // RelaunchAsAdminAndExit(false, false);
-                    //  Do NOTHING
-                }
-            } else {
-                RelaunchAsAdminAndExit(true, false);
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+                if (result == IDYES)
+                    RelaunchAsAdminAndExit(true, !checked, checked ? L"--startup-unelevated" : L"");
+                return;
             }
-        } else {
-            if (isRunAtStartup) {
-                AT_LOG_INFO("Delete task for Run as admin...");
-                DeleteAutoStartTask();
-                AT_LOG_INFO("Creating task for without admin...");
-                CreateAutoStartTask(false);
+            if (RunAtStartup(true, !checked)) {
+                ToggleCheckState(hSubMenu, menuItemId);
+                if (checked)
+                    ShowCustomToolTip(L"Elevated startup disabled. This session is still running as administrator.");
             } else {
-                RelaunchAsAdminAndExit(false, false);
+                MessageBoxW(g_hMainWnd, L"Could not change startup elevation. Check task permissions.", AT_PRODUCT_NAMEW,
+                            MB_OK | MB_ICONERROR);
             }
+            g_GeneralSettings = GetGeneralSettings();
+        } else if (!g_GeneralSettings.IsProcessElevated) {
+            RelaunchAsAdminAndExit(true, false);
         }
-        ToggleCheckState(hSubMenu, menuItemId);
     } break;
 
     case ID_TRAYCONTEXTMENU_CLOSEALLWINDOWS: {
@@ -840,25 +825,14 @@ bool ShowTrayContextMenu(HWND hWnd, POINT pt) {
                 SetMenuItemInfoW(hSubMenu, ID_TRAYCONTEXTMENU_RUNASADMIN, FALSE, &mii);
             }
 
-            if (g_GeneralSettings.IsProcessElevated) {
-                if (isRunAtStartup) {
-                    if (IsTaskRunWithHighestPrivileges()) {
-                        SetCheckState(hSubMenu, ID_TRAYCONTEXTMENU_RUNASADMIN, MF_CHECKED);
-                    } else {
-                        SetCheckState(hSubMenu, ID_TRAYCONTEXTMENU_RUNASADMIN, MF_UNCHECKED);
-                    }
-                } else {
-                    SetCheckState(hSubMenu, ID_TRAYCONTEXTMENU_RUNASADMIN, MF_CHECKED);
-                }
-
-                // If the current process is elevated and RunAtStartup is NOT checked then disable
-                // `Run as Administrator`, because we can't run a non-elevated process from the elevated process.
-                if (!isRunAtStartup) {
-                    EnableMenuItem(hSubMenu, ID_TRAYCONTEXTMENU_RUNASADMIN, MF_BYCOMMAND | MF_DISABLED | MF_GRAYED);
-                } else {
-                    EnableMenuItem(hSubMenu, ID_TRAYCONTEXTMENU_RUNASADMIN, MF_BYCOMMAND | MF_ENABLED);
-                }
-            }
+            const bool adminChecked = isRunAtStartup ? g_GeneralSettings.IsTaskElevated
+                                                    : g_GeneralSettings.IsProcessElevated;
+            SetCheckState(hSubMenu, ID_TRAYCONTEXTMENU_RUNASADMIN, adminChecked ? MF_CHECKED : MF_UNCHECKED);
+            EnableMenuItem(
+                hSubMenu,
+                ID_TRAYCONTEXTMENU_RUNASADMIN,
+                MF_BYCOMMAND | (!isRunAtStartup && g_GeneralSettings.IsProcessElevated ? MF_DISABLED | MF_GRAYED
+                                                                                    : MF_ENABLED));
 
             if (g_Settings.DisableAltTab) {
                 SetCheckState(hSubMenu, ID_TRAYCONTEXTMENU_DISABLEALTTAB, MF_CHECKED);
@@ -930,49 +904,10 @@ void SetCheckState(HMENU hMenu, UINT menuItemID, UINT fState) {
 }
 
 bool RunAtStartup(const bool runAtStartup, const bool withHighestPrivileges) {
-    const bool isElevated = g_GeneralSettings.IsProcessElevated;
-    AT_LOG_INFO("runAtStartup: %d, IsProcessElevated: %d", runAtStartup, isElevated);
-
-    HKEY hKey;
-    LONG result =
-        RegOpenKeyEx(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey);
-
-    // First, always delete the registry entry if it exists. And, we are going to use Task Scheduler to run AltTab at
-    // startup.
-    if (result == ERROR_SUCCESS) {
-        result = RegDeleteValue(hKey, AT_PRODUCT_NAMEW);
-        RegCloseKey(hKey);
-    }
-
-    bool succeeded = false;
-    if (runAtStartup) {
-        DeleteAutoStartTask();
-        if (isElevated && withHighestPrivileges) {
-            succeeded = CreateAutoStartTask(true);
-            if (succeeded) {
-                AT_LOG_INFO("Run at startup enabled with highest privileges.");
-            } else {
-                AT_LOG_INFO("Failed to create task for Run at startup with highest privileges.");
-            }
-        } else {
-            succeeded = CreateAutoStartTask(false);
-            if (succeeded) {
-                AT_LOG_INFO("Run at startup enabled without highest privileges.");
-            } else {
-                AT_LOG_INFO("Failed to create task for Run at startup without highest privileges.");
-            }
-        }
-    } else {
-        // If runAtStartup is false, delete the task in Task Scheduler if it exists.
-        if (IsAutoStartTaskActive()) {
-            succeeded = DeleteAutoStartTask();
-        } else {
-            AT_LOG_INFO("No task found in Task Scheduler for Run at startup.");
-            succeeded = true; // No task to delete, so return true.
-        }
-    }
-
-    return succeeded;
+    const bool succeeded = runAtStartup ? CreateAutoStartTask(withHighestPrivileges) : DeleteAutoStartTask();
+    if (!succeeded)
+        return false;
+    return RemoveStartupFromRegistry();
 }
 
 bool IsRunAtStartup() {
@@ -1010,23 +945,6 @@ bool IsRunAtStartup() {
         if (result == ERROR_SUCCESS && dataSize > 0) {
             // The registry entry exists, so AltTab is set to run at startup
             AT_LOG_INFO("Run at startup is enabled in registry.");
-
-            // This is old mechanism, so going to delete the registry entry and create a task in Task Scheduler
-            if (g_GeneralSettings.IsProcessElevated) {
-                // Create a task in Task Scheduler to run AltTab with highest privileges
-                if (CreateAutoStartTask(true)) {
-                    AT_LOG_INFO("Run at startup enabled with highest privileges.");
-                } else {
-                    AT_LOG_ERROR("Failed to create task for Run at startup with highest privileges.");
-                }
-            } else {
-                if (CreateAutoStartTask(false)) {
-                    AT_LOG_INFO("Run at startup enabled without highest privileges.");
-                } else {
-                    AT_LOG_ERROR("Failed to create task for Run at startup without highest privileges.");
-                }
-            }
-
             return true;
         }
 

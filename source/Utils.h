@@ -49,6 +49,7 @@ int ScaleValueForDPI(int value, int dpi = 96);
 int GetDPIForWindow(HWND hWnd);
 
 bool IsAutoStartTaskActive();
+inline constexpr wchar_t ALTTAB_TASK_SECURITY_DESCRIPTOR[] = L"D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
 bool CreateAutoStartTask(bool runElevated);
 bool DeleteAutoStartTask();
 
@@ -60,11 +61,12 @@ bool RestartApplication();
 
 bool RunAsAdmin(const std::wstring& command, const std::wstring& args = L"");
 
-void RelaunchAsAdminAndExit(const bool elevated, const bool withElvatedArg);
+void RelaunchAsAdminAndExit(
+	const bool elevated, const bool withElvatedArg, const wchar_t* additionalArguments = L"");
 
 bool IsTaskRunWithHighestPrivileges();
 
-bool CheckSingleInstance(const std::wstring& mutexName);
+bool CheckSingleInstance(const std::wstring& mutexName, DWORD waitMilliseconds = 0);
 
 bool InitializeCOM();
 

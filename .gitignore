@@ -13,3 +13,4 @@ Releases/
 *.aps
 IntermediateFiles/
 Scripts/__pycache__/
+BUGS.md

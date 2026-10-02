@@ -196,6 +196,16 @@ if(BUILD_TESTING)
     target_link_libraries(AltTabMonitorTests PRIVATE Shcore user32)
     set_target_properties(AltTabMonitorTests PROPERTIES LINKER_TYPE LLD)
     add_test(NAME AltTabMonitorTests COMMAND AltTabMonitorTests)
+
+    add_executable(AltTabBehaviorTests
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/AltTabBehaviorTests.cpp"
+        "${ALTTAB_SOURCE_DIR}/AltTab.cpp"
+        ${ALTTAB_COMMON_SOURCES}
+        ${ALTTAB_RESOURCES}
+    )
+    alttab_configure_target(AltTabBehaviorTests)
+    set_target_properties(AltTabBehaviorTests PROPERTIES LINKER_TYPE LLD)
+    add_test(NAME AltTabBehaviorTests COMMAND AltTabBehaviorTests)
 endif()
 
 if(ALTTAB_ENABLE_LOGGER)
@@ -239,7 +249,7 @@ if(ALTTAB_ENABLE_LOGGER)
         )
     endif()
 
-    foreach(target_name IN ITEMS AltTab AltTabTester)
+    foreach(target_name IN ITEMS AltTab AltTabTester AltTabBehaviorTests)
         if(TARGET ${target_name})
             target_include_directories(${target_name} PRIVATE "${ALTTAB_LOG4CPP_INCLUDE_DIR}")
             target_link_libraries(${target_name} PRIVATE ${ALTTAB_LOG4CPP_TARGET} ws2_32)

@@ -320,21 +320,6 @@ bool CreateAutoStartTask(bool runElevated) {
         ExitOnFailure(hr, "Cannot create AltTab task folder: %x", hr);
     }
 
-    // If the task exists, just enable it.
-    {
-        IRegisteredTask* pExistingRegisteredTask = NULL;
-        hr = pTaskFolder->GetTask(_bstr_t(wstrTaskName.c_str()), &pExistingRegisteredTask);
-        if (SUCCEEDED(hr)) {
-            // Task exists, try enabling it.
-            hr = pExistingRegisteredTask->put_Enabled(VARIANT_TRUE);
-            pExistingRegisteredTask->Release();
-            if (SUCCEEDED(hr)) {
-                // Function enable. Sounds like a success.
-                ExitFunction();
-            }
-        }
-    }
-
     // Create the task builder object to create the task.
     hr = pService->NewTask(0, &pTask);
     ExitOnFailure(hr, "Failed to create a task definition: %x", hr);
@@ -443,7 +428,7 @@ bool CreateAutoStartTask(bool runElevated) {
     // ------------------------------------------------------
     //  Save the task in the AltTab folder.
     {
-        _variant_t SDDL_FULL_ACCESS_FOR_EVERYONE = L"D:(A;;FA;;;WD)";
+        _variant_t taskSecurityDescriptor = ALTTAB_TASK_SECURITY_DESCRIPTOR;
         hr = pTaskFolder->RegisterTaskDefinition(
             _bstr_t(wstrTaskName.c_str()),
             pTask,
@@ -451,7 +436,7 @@ bool CreateAutoStartTask(bool runElevated) {
             _variant_t(username_domain),
             _variant_t(),
             TASK_LOGON_INTERACTIVE_TOKEN,
-            SDDL_FULL_ACCESS_FOR_EVERYONE,
+            taskSecurityDescriptor,
             &pRegisteredTask);
         ExitOnFailure(hr, "Error saving the Task : %x", hr);
     }
@@ -510,7 +495,8 @@ bool DeleteAutoStartTask() {
     hr = pService->GetFolder(_bstr_t(L"\\AltTab"), &pTaskFolder);
     if (FAILED(hr)) {
         // Folder doesn't exist. No need to disable a non-existing task.
-        hr = S_OK;
+        if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
+            hr = S_OK;
         ExitFunction();
     }
 
@@ -522,6 +508,9 @@ bool DeleteAutoStartTask() {
         if (SUCCEEDED(hr)) {
             // Task exists, try disabling it.
             hr = pTaskFolder->DeleteTask(_bstr_t(wstrTaskName.c_str()), 0);
+            pExistingRegisteredTask->Release();
+        } else if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) {
+            hr = S_OK;
         }
     }
 
@@ -630,7 +619,7 @@ bool RestartApplication() {
     std::wstring applicationPath = GetApplicationPath();
 
     // Replace the existing process with a new instance of the same program
-    intptr_t ret = _wexecl(applicationPath.c_str(), applicationPath.c_str(), nullptr);
+    intptr_t ret = _wexecl(applicationPath.c_str(), applicationPath.c_str(), L"--relaunch", nullptr);
 
     // If _wexecl returns, it means the new process failed to start
     if (ret == -1) {
@@ -665,12 +654,19 @@ bool RunAsAdmin(const std::wstring& command, const std::wstring& args) {
     return true;
 }
 
-void RelaunchAsAdminAndExit(const bool elevated, const bool withElvatedArg) {
+void RelaunchAsAdminAndExit(const bool elevated, const bool withElvatedArg, const wchar_t* additionalArguments) {
     // Log
     AT_LOG_INFO("elevated: %d, withElvatedArg: %d", elevated, withElvatedArg);
 
     wchar_t exePath[MAX_PATH] = { 0 };
     GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::wstring arguments = L"--relaunch";
+    if (withElvatedArg)
+        arguments += L" --elevated";
+    if (*additionalArguments) {
+        arguments += L" ";
+        arguments += additionalArguments;
+    }
 
     SHELLEXECUTEINFOW sei = { 0 };
     sei.cbSize = sizeof(sei);
@@ -679,19 +675,12 @@ void RelaunchAsAdminAndExit(const bool elevated, const bool withElvatedArg) {
         sei.lpVerb = L"runas"; // Triggers UAC elevation
     }
     sei.lpFile = exePath; // Path to this executable
-    if (withElvatedArg) {
-        sei.lpParameters = L"--elevated"; // Optional: to pass a flag
-    } else {
-        sei.lpParameters = L""; // No additional parameters
-    }
+    sei.lpParameters = arguments.c_str();
     sei.nShow = SW_SHOWNORMAL;
 
     if (ShellExecuteExW(&sei)) {
-        // Optional: wait for new elevated process to start up
-        // WaitForInputIdle(sei.hProcess, 1000);
-        // CloseHandle(sei.hProcess);
-
-        // Exit current process immediately
+        if (sei.hProcess)
+            CloseHandle(sei.hProcess);
         ExitProcess(0);
     } else {
         DWORD err = GetLastError();
@@ -712,7 +701,6 @@ bool IsTaskRunWithHighestPrivileges() {
     bool result = false;
     ITaskService* pService = nullptr;
     ITaskFolder* pTaskFolder = nullptr;
-    ITaskFolder* pRootFolder = nullptr;
     IRegisteredTask* pTask = nullptr;
     ITaskDefinition* pDef = nullptr;
     IPrincipal* pPrincipal = nullptr;
@@ -727,10 +715,6 @@ bool IsTaskRunWithHighestPrivileges() {
     wstrTaskName = L"Autorun for ";
     wstrTaskName += username;
 
-    // Get the executable path passed to the custom action.
-    WCHAR wszExecutablePath[MAX_PATH];
-    GetModuleFileName(NULL, wszExecutablePath, MAX_PATH);
-
     // ------------------------------------------------------
     // Create an instance of the Task Service.
     hr = CoCreateInstance(
@@ -742,17 +726,9 @@ bool IsTaskRunWithHighestPrivileges() {
     ExitOnFailure(hr, "ITaskService::Connect failed: %x", hr);
 
     // ------------------------------------------------------
-    // Get the AltTab task folder. Creates it if it doesn't exist.
+    // Get the AltTab task folder.
     hr = pService->GetFolder(_bstr_t(L"\\AltTab"), &pTaskFolder);
-    if (FAILED(hr)) {
-        // Folder doesn't exist. Get the Root folder and create the AltTab subfolder.
-        hr = pService->GetFolder(_bstr_t(L"\\"), &pRootFolder);
-        ExitOnFailure(hr, "Cannot get Root Folder pointer: %x", hr);
-        hr = pRootFolder->CreateFolder(_bstr_t(L"\\AltTab"), _variant_t(L""), &pTaskFolder);
-        if (FAILED(hr)) {
-            ExitOnFailure(hr, "Cannot create AltTab task folder: %x", hr);
-        }
-    }
+    ExitOnFailure(hr, "Cannot get AltTab task folder: %x", hr);
 
     hr = pTaskFolder->GetTask(_bstr_t(wstrTaskName.c_str()), &pTask);
     if (SUCCEEDED(hr)) {
@@ -777,8 +753,6 @@ LExit:
         pDef->Release();
     if (pTask)
         pTask->Release();
-    if (pRootFolder)
-        pRootFolder->Release();
     if (pTaskFolder)
         pTaskFolder->Release();
     if (pService)
@@ -786,16 +760,15 @@ LExit:
     return result;
 }
 
-bool CheckSingleInstance(const std::wstring& mutexName) {
-    HANDLE hMutex = CreateMutexW(nullptr, TRUE, mutexName.c_str());
-    const DWORD lastError = GetLastError();
-    if (hMutex != nullptr && lastError == ERROR_ALREADY_EXISTS) {
-        // Another instance already owns the named mutex.
+bool CheckSingleInstance(const std::wstring& mutexName, DWORD waitMilliseconds) {
+    HANDLE hMutex = CreateMutexW(nullptr, FALSE, mutexName.c_str());
+    if (!hMutex)
+        return false;
+    const DWORD result = WaitForSingleObject(hMutex, waitMilliseconds);
+    if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) {
         CloseHandle(hMutex);
         return false;
     }
-    // Either this is the first instance (the mutex is intentionally kept open for
-    // the process lifetime) or CreateMutexW failed; allow this instance to run.
     return true;
 }
 
