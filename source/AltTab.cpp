@@ -224,6 +224,11 @@ wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance, _In_ LPWSTR
         g_KeyboardHook = nullptr;
     }
 
+    if (g_hMainWnd) {
+        DestroyWindow(g_hMainWnd);
+        g_hMainWnd = nullptr;
+    }
+
     // Un-initialize common platform services.
     UninitializeCOM();
 
@@ -340,11 +345,6 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 
 // Function to create a hidden window for tray icon handling
 HWND CreateMainWindow(HINSTANCE hInstance) {
-    HWND hwndFrgnd = GetForegroundWindow();
-    DWORD idThreadAttachTo = hwndFrgnd ? GetWindowThreadProcessId(hwndFrgnd, NULL) : 0;
-    if (idThreadAttachTo) {
-        AttachThreadInput(GetCurrentThreadId(), idThreadAttachTo, TRUE);
-    }
     WNDCLASS wc = { 0 };
     wc.lpfnWndProc = MainWndProc;
     wc.hInstance = hInstance;

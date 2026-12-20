@@ -494,8 +494,7 @@ INT_PTR CALLBACK ATSettingsDlgProc(HWND hDlg, UINT message, WPARAM wParam, LPARA
         if (hFont) {
             DeleteObject(hFont);
         }
-        DestroyIcon((HICON)SendMessageW(hDlg, WM_GETICON, ICON_SMALL, 0));
-        DestroyIcon((HICON)SendMessageW(hDlg, WM_GETICON, ICON_BIG, 0));
+        // Note: the dialog icon is a shared icon from LoadIcon() and must not be destroyed.
 
         settingsMonitorOptions.clear();
         g_hSettingsWnd = nullptr;

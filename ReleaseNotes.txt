@@ -13,6 +13,39 @@ Known Issues
 - Available @ https://sourceforge.net/p/alttab/tickets/
 
 
+1.2.0.0 new features and bug fixes
+----------------------------------
++ Improved UWP / Windows packaged app support (Settings, Sticky Notes, etc.):
+  > Fixed window switching away from UWP / ApplicationFrameHost windows by
+    adding foreground-thread attachment, SwitchToThisWindow, and SendInput
+    Alt-unlock fallbacks when Windows blocks SetForegroundWindow.
+  > Resolved real UWP / MSIX app icons via AUMID and shell:AppsFolder with
+    clean 32-bit alpha transparency and in-memory caching for both Dock and
+    List layouts.
+  > Resolved real UWP child PID, process name, and executable path for
+    ApplicationFrameWindow windows, and prevented Terminate from killing
+    ApplicationFrameHost.exe (which would close all open UWP apps at once).
+
++ Fixed Copy Path and Copy Title in the switcher context menu by opening the
+  clipboard with the persistent main window handle instead of the destroyed
+  switcher handle.
+
++ Fixed custom tooltip dangling text pointer and timer leaks when hovering
+  items with indefinite duration (-1).
+
++ Fixed permanent startup AttachThreadInput leak in CreateMainWindow and
+  cleaned up tray icons on Exit, Restart, and elevated relaunch to avoid
+  ghost icons.
+
++ Fixed Settings dialog calling DestroyIcon on a shared LoadIcon handle.
+
++ Fixed Unicode / non-ASCII case-insensitive string comparison and search
+  helpers in Utils, and made ATCloseWindow non-blocking using PostMessageW.
+
++ Hardened startup scheduled-task ACLs, atomic task updates, single-instance
+  mutex handoff, and search-box space input handling.
+
+
 2026.2.0.0 new features and bug fixes
 -------------------------------------
 + Reworked the switcher with a native Windows 11-style layout while retaining

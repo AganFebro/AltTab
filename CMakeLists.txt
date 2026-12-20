@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.29)
 
-project(AltTab VERSION 1.1.0.0 LANGUAGES CXX)
+project(AltTab VERSION 1.2.0.0 LANGUAGES CXX)
 
 cmake_policy(SET CMP0091 NEW)
 set(CMAKE_CXX_STANDARD 20)

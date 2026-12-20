@@ -75,6 +75,12 @@ int main() {
     assert(!g_hAltTabWnd && !g_idThreadAttachTo);
     assert(!g_IsAltTab && !g_IsAltCtrlTab && !g_IsAltBacktick);
     assert(g_SelectedIndex == -1 && g_SearchString.empty());
+
+    assert(EqualsIgnoreCase(L"Docs \u2014 Visual Studio", L"docs \u2014 visual studio"));
+    assert(InStr(L"Notes \u2014 \u65e5\u672c\u8a9e", L"\u2014 \u65e5\u672c"));
+    assert(EqualsIgnoreCase("Test\xC3\xA9", "test\xC3\xA9"));
+    assert(ToLower(L"AbC \u2014 \u65e5\u672c\u8a9e") == L"abc \u2014 \u65e5\u672c\u8a9e");
+
     std::cout << "AltTab behavior tests passed\n";
     return 0;
 }

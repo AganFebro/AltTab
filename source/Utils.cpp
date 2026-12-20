@@ -1,7 +1,10 @@
 #include "PreCompile.h"
 #include "Utils.h"
+#include "GlobalData.h"
 #include <algorithm>
+#include <cctype>
 #include <comdef.h>
+#include <cwctype>
 #include <fcntl.h>
 #include <io.h>
 #include <iostream>
@@ -65,14 +68,14 @@ std::vector<std::wstring> Split(const std::wstring& s, const std::wstring& seps)
 }
 
 bool EqualsIgnoreCase(const std::string& str1, const std::string& t) {
-    return str1.size() == t.size() && std::equal(str1.begin(), str1.end(), t.begin(), [](auto a, auto b) {
-        return std::tolower(a) == std::tolower(b);
+    return str1.size() == t.size() && std::equal(str1.begin(), str1.end(), t.begin(), [](char a, char b) {
+        return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
     });
 }
 
 bool EqualsIgnoreCase(const std::wstring& str1, const std::wstring& t) {
-    return str1.size() == t.size() && std::equal(str1.begin(), str1.end(), t.begin(), [](auto a, auto b) {
-        return std::tolower(a) == std::tolower(b);
+    return str1.size() == t.size() && std::equal(str1.begin(), str1.end(), t.begin(), [](wchar_t a, wchar_t b) {
+        return std::towlower(a) == std::towlower(b);
     });
 }
 
@@ -130,7 +133,7 @@ bool InStr(const std::wstring& str, const std::wstring& substr) {
                str.end(),
                substr.begin(),
                substr.end(),
-               [](wchar_t c1, wchar_t c2) { return std::toupper(c1) == std::toupper(c2); })
+               [](wchar_t c1, wchar_t c2) { return std::towupper(c1) == std::towupper(c2); })
            != str.end();
 }
 
@@ -139,11 +142,8 @@ bool InStr(const std::wstring& str, const std::wstring& substr) {
 std::string ToLower(const char* s) {
     std::string ret;
     for (int i = 0; s[i] != '\0'; ++i) {
-        if (isupper(s[i])) {
-            ret += (char)(tolower(s[i]));
-        } else {
-            ret += s[i];
-        }
+        const unsigned char ch = static_cast<unsigned char>(s[i]);
+        ret += static_cast<char>(std::tolower(ch));
     }
     return ret;
 }
@@ -618,6 +618,14 @@ bool IsProcessElevated(const bool use_cached_value) {
 bool RestartApplication() {
     std::wstring applicationPath = GetApplicationPath();
 
+    if (g_hMainWnd) {
+        NOTIFYICONDATAW nid{};
+        nid.cbSize = sizeof(nid);
+        nid.hWnd = g_hMainWnd;
+        nid.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+
     // Replace the existing process with a new instance of the same program
     intptr_t ret = _wexecl(applicationPath.c_str(), applicationPath.c_str(), L"--relaunch", nullptr);
 
@@ -681,6 +689,13 @@ void RelaunchAsAdminAndExit(const bool elevated, const bool withElvatedArg, cons
     if (ShellExecuteExW(&sei)) {
         if (sei.hProcess)
             CloseHandle(sei.hProcess);
+        if (g_hMainWnd) {
+            NOTIFYICONDATAW nid{};
+            nid.cbSize = sizeof(nid);
+            nid.hWnd = g_hMainWnd;
+            nid.uID = 1;
+            Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
         ExitProcess(0);
     } else {
         DWORD err = GetLastError();

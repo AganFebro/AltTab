@@ -13,13 +13,17 @@
 #include "Logger.h"
 
 #include <CommCtrl.h>
+#include <appmodel.h>
 #include <commoncontrols.h>
 #include <Psapi.h>
 #include <Windows.h>
 #include <dwmapi.h>
 #include <filesystem>
 #include <format>
+#include <propkey.h>
+#include <propsys.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <string>
 #include <vector>
 #include <winnt.h>
@@ -55,6 +59,7 @@ static std::unique_ptr<SwitcherRenderer> g_SwitcherRenderer;
 static HIMAGELIST g_hRowHeightImageList = nullptr;
 static DockGeometry g_DockGeometry{};
 static bool g_IsUpdatingSwitcher = false;
+static std::wstring g_TooltipText;
 
 // Forward declarations of functions included in this code module:
 INT_PTR CALLBACK ATAboutDlgProc(HWND, UINT, WPARAM, LPARAM);
@@ -64,6 +69,7 @@ HWND GetOwnerWindowHwnd(HWND hWnd);
 static void AddListViewItem(HWND hListView, int index, const AltTabWindowData& windowData);
 static void ContextMenuItemHandler(HWND hWnd, HMENU hSubMenu, UINT menuItemId);
 static BOOL TerminateProcessEx(DWORD pid);
+static BOOL TerminateWindowProcess(const AltTabWindowData& windowData);
 static void ATCloseWindow(const int index);
 static bool IsExcludedProcess(const std::wstring& processName);
 
@@ -254,9 +260,196 @@ namespace {
         return nullptr;
     }
 
+    struct ScopedComInit {
+        bool initialized{ false };
+        ScopedComInit() {
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            initialized = SUCCEEDED(hr);
+        }
+        ~ScopedComInit() {
+            if (initialized)
+                CoUninitialize();
+        }
+    };
+
+    struct PackagedIconCache {
+        std::unordered_map<std::wstring, HICON> icons;
+        ~PackagedIconCache() {
+            for (auto& [key, icon] : icons) {
+                if (icon)
+                    DestroyIcon(icon);
+            }
+        }
+    };
+
+    std::wstring GetWindowPropertyAumid(HWND hWnd) {
+        if (!hWnd || !IsWindow(hWnd))
+            return {};
+        IPropertyStore* store = nullptr;
+        if (FAILED(SHGetPropertyStoreForWindow(hWnd, IID_PPV_ARGS(&store))) || !store)
+            return {};
+
+        PROPVARIANT value;
+        PropVariantInit(&value);
+        std::wstring aumid;
+        if (SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &value)) && value.vt == VT_LPWSTR && value.pwszVal)
+            aumid = value.pwszVal;
+        PropVariantClear(&value);
+        store->Release();
+        return aumid;
+    }
+
+    DWORD ResolveAppProcessId(HWND hWnd, DWORD windowPid) {
+        if (!hWnd)
+            return windowPid;
+        wchar_t className[64]{};
+        if (GetClassNameW(hWnd, className, _countof(className)) > 0
+            && wcscmp(className, L"ApplicationFrameWindow") == 0) {
+            struct ChildSearch {
+                DWORD hostPid;
+                DWORD childPid;
+            } search{ windowPid, 0 };
+
+            EnumChildWindows(
+                hWnd,
+                [](HWND child, LPARAM lParam) -> BOOL {
+                    auto* state = reinterpret_cast<ChildSearch*>(lParam);
+                    DWORD pid = 0;
+                    GetWindowThreadProcessId(child, &pid);
+                    if (pid != 0 && pid != state->hostPid) {
+                        state->childPid = pid;
+                        return FALSE;
+                    }
+                    return TRUE;
+                },
+                reinterpret_cast<LPARAM>(&search));
+
+            if (search.childPid != 0)
+                return search.childPid;
+        }
+        return windowPid;
+    }
+
+    std::wstring GetProcessAumid(DWORD pid) {
+        if (pid == 0)
+            return {};
+        HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hProcess)
+            return {};
+
+        UINT32 length = 0;
+        LONG rc = GetApplicationUserModelId(hProcess, &length, nullptr);
+        std::wstring aumid;
+        if (rc == ERROR_INSUFFICIENT_BUFFER && length > 1) {
+            aumid.resize(length);
+            rc = GetApplicationUserModelId(hProcess, &length, aumid.data());
+            if (rc == ERROR_SUCCESS) {
+                if (!aumid.empty() && aumid.back() == L'\0')
+                    aumid.pop_back();
+            } else {
+                aumid.clear();
+            }
+        }
+        CloseHandle(hProcess);
+        return aumid;
+    }
+
+    HICON BitmapToIcon(HBITMAP hBitmap) {
+        if (!hBitmap)
+            return nullptr;
+        BITMAP bm{};
+        if (GetObjectW(hBitmap, sizeof(bm), &bm) != sizeof(bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0)
+            return nullptr;
+
+        const int stride = ((bm.bmWidth + 15) / 16) * 2;
+        std::vector<BYTE> maskBits(static_cast<size_t>(stride) * static_cast<size_t>(bm.bmHeight), 0);
+        HBITMAP hMask = CreateBitmap(bm.bmWidth, bm.bmHeight, 1, 1, maskBits.data());
+        if (!hMask)
+            return nullptr;
+
+        ICONINFO info{};
+        info.fIcon = TRUE;
+        info.hbmColor = hBitmap;
+        info.hbmMask = hMask;
+        HICON hIcon = CreateIconIndirect(&info);
+        DeleteObject(hMask);
+        return hIcon;
+    }
+
+    HICON LoadPackagedAppIcon(const AltTabWindowData& window, int desiredSize) {
+        ScopedComInit com;
+        HWND targetHwnd = window.hOwner ? window.hOwner : window.hWnd;
+        std::wstring aumid = GetWindowPropertyAumid(targetHwnd);
+        if (aumid.empty()) {
+            const DWORD appPid = ResolveAppProcessId(targetHwnd, window.PID);
+            aumid = GetProcessAumid(appPid);
+        }
+        if (aumid.empty())
+            return nullptr;
+
+        static PackagedIconCache cache;
+        const std::wstring cacheKey = aumid + L"#" + std::to_wstring(desiredSize);
+        if (const auto it = cache.icons.find(cacheKey); it != cache.icons.end())
+            return it->second;
+
+        const std::wstring parsingName = L"shell:AppsFolder\\" + aumid;
+        IShellItemImageFactory* factory = nullptr;
+        if (FAILED(SHCreateItemFromParsingName(parsingName.c_str(), nullptr, IID_PPV_ARGS(&factory))) || !factory)
+            return nullptr;
+
+        HBITMAP hBitmap = nullptr;
+        const SIZE size{ desiredSize, desiredSize };
+        HRESULT hr = factory->GetImage(size, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT, &hBitmap);
+        if (FAILED(hr) || !hBitmap)
+            hr = factory->GetImage(size, SIIGBF_RESIZETOFIT, &hBitmap);
+        factory->Release();
+
+        if (FAILED(hr) || !hBitmap)
+            return nullptr;
+
+        HICON hIcon = BitmapToIcon(hBitmap);
+        DeleteObject(hBitmap);
+        if (hIcon)
+            cache.icons.emplace(cacheKey, hIcon);
+        return hIcon;
+    }
+
+    bool GetProcessImagePath(DWORD pid, std::wstring& outPath) {
+        if (pid == 0)
+            return false;
+        HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hProcess)
+            return false;
+
+        std::wstring buffer(1024, L'\0');
+        DWORD size = static_cast<DWORD>(buffer.size());
+        bool ok = QueryFullProcessImageNameW(hProcess, 0, buffer.data(), &size) != FALSE;
+        if (ok) {
+            buffer.resize(size);
+        } else {
+            const DWORD copied = GetModuleFileNameExW(hProcess, nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+            if (copied > 0) {
+                buffer.resize(copied);
+                ok = true;
+            }
+        }
+        CloseHandle(hProcess);
+        if (!ok || buffer.empty())
+            return false;
+        outPath = std::move(buffer);
+        return true;
+    }
+
     void AddBestIcon(HIMAGELIST imageList, const AltTabWindowData& window, int desiredSize) {
-        if (IconIsAtLeast(window.hIcon, desiredSize)) {
+        const HICON defaultAppIcon = LoadIcon(nullptr, IDI_APPLICATION);
+        const bool hasRealWindowIcon = window.hIcon && window.hIcon != defaultAppIcon;
+
+        if (hasRealWindowIcon && IconIsAtLeast(window.hIcon, desiredSize)) {
             ImageList_AddIcon(imageList, window.hIcon);
+            return;
+        }
+        if (HICON packagedIcon = LoadPackagedAppIcon(window, desiredSize)) {
+            ImageList_AddIcon(imageList, packagedIcon);
             return;
         }
         if (HICON shellIcon = LoadShellIcon(window.FullPath)) {
@@ -272,16 +465,23 @@ namespace {
 BOOL CALLBACK EnumWindowsProc(HWND hWnd, LPARAM lParam) {
     if (IsAltTabWindow(hWnd)) {
         HWND hOwner = GetOwnerWindowHwnd(hWnd);
-        DWORD processId;
+        DWORD processId = 0;
         GetWindowThreadProcessId(hWnd, &processId);
 
         if (processId != 0) {
-            HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+            DWORD resolvedPid = ResolveAppProcessId(hOwner, processId);
+            if (resolvedPid == processId && hOwner != hWnd)
+                resolvedPid = ResolveAppProcessId(hWnd, processId);
 
-            if (hProcess != nullptr) {
-                wchar_t szProcessPath[MAX_PATH];
-                if (GetModuleFileNameEx(hProcess, nullptr, szProcessPath, MAX_PATH)) {
-                    std::filesystem::path filePath = szProcessPath;
+            std::wstring processPath;
+            if (!GetProcessImagePath(resolvedPid, processPath)) {
+                resolvedPid = processId;
+                GetProcessImagePath(resolvedPid, processPath);
+            }
+
+            if (!processPath.empty()) {
+                {
+                    std::filesystem::path filePath = processPath;
 
                     // Always get the title of owner window, otherwise popup window title will be displayed.
                     const int bufferSize = 256;
@@ -303,7 +503,7 @@ BOOL CALLBACK EnumWindowsProc(HWND hWnd, LPARAM lParam) {
                     item.Title = title;
                     item.ProcessName = filePath.filename().wstring();
                     item.FullPath = filePath.wstring();
-                    item.PID = processId;
+                    item.PID = resolvedPid;
                     item.IsConflictProcess = false;
                     item.IsBeingClosed = false;
 
@@ -382,8 +582,6 @@ BOOL CALLBACK EnumWindowsProc(HWND hWnd, LPARAM lParam) {
                         vItems->push_back(std::move(item));
                     }
                 }
-
-                CloseHandle(hProcess);
             }
         }
     }
@@ -472,6 +670,9 @@ HWND ShowAltTabWindow(HWND& hAltTabWnd, int direction) {
     if (created) {
         SetWindowPos(hAltTabWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetForegroundWindow(hAltTabWnd);
+        if (GetForegroundWindow() != hAltTabWnd) {
+            SwitchToThisWindow(hAltTabWnd, TRUE);
+        }
         RedrawWindow(hAltTabWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
     }
 
@@ -550,10 +751,7 @@ static void CommitAltTabWindowSnapshot(std::vector<AltTabWindowData> windows, bo
     }
 
     for (const auto& item : windows) {
-        if (dock)
-            AddBestIcon(hImageList, item, imageSize);
-        else
-            ImageList_AddIcon(hImageList, item.hIcon);
+        AddBestIcon(hImageList, item, imageSize);
     }
 
     g_IsUpdatingSwitcher = true;
@@ -1030,7 +1228,7 @@ bool TryHandleCommonKeyboardHotkeys(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM 
                 return true;
             }
             g_AltTabWindows[ind].IsBeingClosed = true;
-            TerminateProcessEx(g_AltTabWindows[ind].PID);
+            TerminateWindowProcess(g_AltTabWindows[ind]);
         } else {
             AT_LOG_INFO("Delete Pressed!");
 
@@ -1535,7 +1733,8 @@ void SetAltTabActiveWindow() {
 }
 
 void CopyToClipboard(const std::wstring& text) {
-    if (OpenClipboard(g_hAltTabWnd)) {
+    HWND owner = g_hMainWnd ? g_hMainWnd : g_hAltTabWnd;
+    if (OpenClipboard(owner)) {
         EmptyClipboard();
         HGLOBAL hGlobal = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
         if (hGlobal) {
@@ -1583,7 +1782,7 @@ void ContextMenuItemHandler(HWND hWnd, HMENU /*hSubMenu*/, UINT menuItemId) {
     case ID_CONTEXTMENU_KILL_PROCESS: {
         const int ind = ATWListViewGetSelectedItem();
         if (ind != -1) {
-            TerminateProcessEx(g_AltTabWindows[ind].PID);
+            TerminateWindowProcess(g_AltTabWindows[ind]);
         }
     } break;
 
@@ -1639,7 +1838,7 @@ void ContextMenuItemHandler(HWND hWnd, HMENU /*hSubMenu*/, UINT menuItemId) {
         }
         if (terminateAllWindows) {
             for (auto& g_AltTabWindow : g_AltTabWindows) {
-                TerminateProcessEx(g_AltTabWindow.PID);
+                TerminateWindowProcess(g_AltTabWindow);
             }
         } else {
             SetAltTabActiveWindow();
@@ -1751,6 +1950,15 @@ BOOL TerminateProcessEx(DWORD pid) {
     return FALSE;
 }
 
+BOOL TerminateWindowProcess(const AltTabWindowData& windowData) {
+    // Avoid terminating ApplicationFrameHost.exe when a UWP app's child process cannot be resolved,
+    // because killing the host crashes every open UWP application at once.
+    if (EqualsIgnoreCase(windowData.ProcessName, L"ApplicationFrameHost.exe")) {
+        return PostMessageW(windowData.hWnd, WM_CLOSE, 0, 0);
+    }
+    return TerminateProcessEx(windowData.PID);
+}
+
 void ATCloseWindow(const int index) {
     if (index >= 0 && index < g_AltTabWindows.size()) {
         AltTabWindowData& windowData = g_AltTabWindows[index];
@@ -1787,25 +1995,14 @@ void ATCloseWindow(const int index) {
         ListView_RedrawItems(g_hListView, index, index);
         UpdateWindow(g_hListView);
 
-        // Allow some time for the redraw to complete so that the use can see the change
-        Sleep(50);
+        // Post SC_CLOSE asynchronously so hung windows or modal "Save changes?" prompts
+        // cannot block the AltTab UI thread or trip Windows' low-level keyboard hook timeout.
+        PostMessageW(windowData.hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
 
-        // If there is a modal dialog box is open for the window, both WM_CLOSE and SC_CLOSE will
-        // close the dialog box on sending the WM_CLOSE on the hWnd instead of closing the actual window.
-        // The reason behind this is actual window handle (hOwner) is not the foreground window, instead
-        // the dialog box is the foreground window.
-        // And sending WM_CLOSE to hOwner will not close the actual window if there is no dialog box.
-        // So, first send SC_CLOSE to hWnd, wait for some time and then send SC_CLOSE to hOwner if hOwner
-        // is different than hWnd.
-        SendMessageW(windowData.hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
-        Sleep(50);
-
-        // If the hWnd is not same as hOwner then also send the SC_CLOSE to hOwner
+        // If hOwner differs from hWnd (e.g. a modal dialog was open), also request closing the owner.
         if (windowData.hOwner != windowData.hWnd && IsWindow(windowData.hOwner)) {
-            SendMessageW(windowData.hOwner, WM_SYSCOMMAND, SC_CLOSE, 0);
+            PostMessageW(windowData.hOwner, WM_SYSCOMMAND, SC_CLOSE, 0);
         }
-
-        // TODO: Check if still the window is not closed then try to send WM_CLOSE
     }
 }
 
@@ -2628,21 +2825,74 @@ bool ActivateWindow(HWND hTargetWnd) {
         GetForegroundWindow());
 
     if (!activated) {
+        const HWND currentForeground = GetForegroundWindow();
         const DWORD currentThread = GetCurrentThreadId();
+        const DWORD foregroundThread =
+            (currentForeground && !IsHungAppWindowEx(currentForeground))
+                ? GetWindowThreadProcessId(currentForeground, nullptr)
+                : 0;
         const DWORD targetThread = GetWindowThreadProcessId(hTargetWnd, nullptr);
-        const BOOL attached = targetThread && targetThread != currentThread
-                                  ? AttachThreadInput(currentThread, targetThread, TRUE)
-                                  : FALSE;
+
+        const BOOL attachedToForeground =
+            foregroundThread && foregroundThread != currentThread && foregroundThread != g_idThreadAttachTo
+                ? AttachThreadInput(currentThread, foregroundThread, TRUE)
+                : FALSE;
+        const BOOL attachedToTarget =
+            targetThread && targetThread != currentThread && targetThread != foregroundThread
+                    && targetThread != g_idThreadAttachTo
+                ? AttachThreadInput(currentThread, targetThread, TRUE)
+                : FALSE;
+
+        BringWindowToTop(hTargetWnd);
         [[maybe_unused]] const BOOL retryResult = SetForegroundWindow(hTargetWnd);
         activated = isTargetForeground();
         AT_LOG_INFO(
-            "Foreground retry target [%p]: attached = %d, result = %d, foreground = [%p]",
+            "Foreground retry target [%p]: attachedFG = %d, attachedTarget = %d, result = %d, foreground = [%p]",
             hTargetWnd,
-            attached,
+            attachedToForeground,
+            attachedToTarget,
             retryResult,
             GetForegroundWindow());
-        if (attached)
+
+        if (attachedToTarget)
             AttachThreadInput(currentThread, targetThread, FALSE);
+        if (attachedToForeground)
+            AttachThreadInput(currentThread, foregroundThread, FALSE);
+    }
+
+    if (!activated) {
+        SwitchToThisWindow(hTargetWnd, TRUE);
+        activated = isTargetForeground();
+        AT_LOG_INFO(
+            "Foreground SwitchToThisWindow target [%p]: success = %d, foreground = [%p]",
+            hTargetWnd,
+            activated,
+            GetForegroundWindow());
+    }
+
+    if (!activated) {
+        // UWP / ApplicationFrameHost windows (e.g. Settings, Sticky Notes) reject cross-container
+        // AttachThreadInput, leaving SetForegroundWindow blocked by Windows' foreground lock.
+        // Synthesizing an Alt press around SetForegroundWindow unlocks foreground transfer.
+        INPUT altDown{};
+        altDown.type = INPUT_KEYBOARD;
+        altDown.ki.wVk = VK_MENU;
+        altDown.ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+
+        INPUT altUp = altDown;
+        altUp.ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+
+        SendInput(1, &altDown, sizeof(INPUT));
+        BringWindowToTop(hTargetWnd);
+        [[maybe_unused]] const BOOL fallbackResult = SetForegroundWindow(hTargetWnd);
+        SendInput(1, &altUp, sizeof(INPUT));
+
+        activated = isTargetForeground();
+        AT_LOG_INFO(
+            "Foreground SendInput fallback target [%p]: result = %d, foreground = [%p]",
+            hTargetWnd,
+            fallbackResult,
+            GetForegroundWindow());
     }
 
     AT_LOG_INFO(
@@ -2774,6 +3024,8 @@ void CreateCustomToolTip() {
 
 void ShowCustomToolTip(const std::wstring& tooltipText, const int duration /*= 3000*/) {
     AT_LOG_TRACE;
+    if (!g_hCustomToolTip)
+        return;
 #if 0
     // TODO: Still this is not working properly so going with alternative
     ToolTipInfo* tti = new ToolTipInfo { tooltipText, duration };
@@ -2787,12 +3039,19 @@ void ShowCustomToolTip(const std::wstring& tooltipText, const int duration /*= 3
         GetCursorPos(&pt);
 
         // Slight offset to avoid covering the mouse pointer
-        g_ToolInfo.lpszText = (LPWSTR)(LPCWSTR)tooltipText.c_str();
+        g_TooltipText = tooltipText;
+        g_ToolInfo.lpszText = g_TooltipText.data();
         SendMessageW(g_hCustomToolTip, TTM_SETTOOLINFO, 0, (LPARAM)&g_ToolInfo);
         SendMessageW(g_hCustomToolTip, TTM_TRACKPOSITION, 0, (LPARAM)(DWORD)MAKELONG(pt.x + 12, pt.y + 12));
         SendMessageW(g_hCustomToolTip, TTM_TRACKACTIVATE, true, (LPARAM)(LPTOOLINFO)&g_ToolInfo);
 
-        g_TooltipTimerId = SetTimer(nullptr, TIMER_CUSTOM_TOOLTIP, duration, HideCustomToolTip);
+        if (g_TooltipTimerId) {
+            KillTimer(nullptr, g_TooltipTimerId);
+            g_TooltipTimerId = 0;
+        }
+        if (duration > 0) {
+            g_TooltipTimerId = SetTimer(nullptr, TIMER_CUSTOM_TOOLTIP, static_cast<UINT>(duration), HideCustomToolTip);
+        }
         g_TooltipVisible = true;
     }
 #endif // 0
@@ -2800,21 +3059,35 @@ void ShowCustomToolTip(const std::wstring& tooltipText, const int duration /*= 3
 
 void ShowCustomToolTipAt(const std::wstring& tooltipText, const POINT& pt, const int duration /*= 3000*/) {
     AT_LOG_TRACE;
+    if (!g_hCustomToolTip)
+        return;
     if (!g_TooltipVisible) {
-        g_ToolInfo.lpszText = (LPWSTR)(LPCWSTR)tooltipText.c_str();
+        g_TooltipText = tooltipText;
+        g_ToolInfo.lpszText = g_TooltipText.data();
         SendMessageW(g_hCustomToolTip, TTM_SETTOOLINFO, 0, (LPARAM)&g_ToolInfo);
         SendMessageW(g_hCustomToolTip, TTM_TRACKPOSITION, 0, (LPARAM)(DWORD)MAKELONG(pt.x, pt.y));
         SendMessageW(g_hCustomToolTip, TTM_TRACKACTIVATE, true, (LPARAM)(LPTOOLINFO)&g_ToolInfo);
 
-        g_TooltipTimerId = SetTimer(nullptr, TIMER_CUSTOM_TOOLTIP, duration, HideCustomToolTip);
+        if (g_TooltipTimerId) {
+            KillTimer(nullptr, g_TooltipTimerId);
+            g_TooltipTimerId = 0;
+        }
+        if (duration > 0) {
+            g_TooltipTimerId = SetTimer(nullptr, TIMER_CUSTOM_TOOLTIP, static_cast<UINT>(duration), HideCustomToolTip);
+        }
         g_TooltipVisible = true;
     }
 }
 
 void CALLBACK HideCustomToolTip(HWND /*hWnd*/, UINT /*uMsg*/, UINT_PTR /*idEvent*/, DWORD /*dwTime*/) {
     AT_LOG_TRACE;
-    KillTimer(nullptr, g_TooltipTimerId);
-    SendMessageW(g_hCustomToolTip, TTM_TRACKACTIVATE, false, (LPARAM)(LPTOOLINFO)&g_ToolInfo);
+    if (g_TooltipTimerId) {
+        KillTimer(nullptr, g_TooltipTimerId);
+        g_TooltipTimerId = 0;
+    }
+    if (g_hCustomToolTip) {
+        SendMessageW(g_hCustomToolTip, TTM_TRACKACTIVATE, false, (LPARAM)(LPTOOLINFO)&g_ToolInfo);
+    }
     g_TooltipVisible = false;
 }
 
