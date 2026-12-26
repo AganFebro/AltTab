@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working in this
 
 ## Project Overview
 
-AltTab is a Win32 C++ desktop application that replaces the native Windows Alt+Tab task switcher. It provides fuzzy-matched window search, Alt+Backtick switching within related applications, process grouping, process termination, tray integration, and INI-based appearance customization. It targets x64 Windows and is built with CMake, Ninja, and LLVM `clang-cl`.
+AltTab is a Win32 C++20 desktop application that replaces the native Windows Alt+Tab task switcher. It provides fuzzy-matched window search, Alt+Backtick switching within related applications, UWP/packaged app support, horizontal Dock and vertical List layouts, multi-monitor placement, process grouping and termination, tray integration, and INI-based appearance customization. It targets x64 Windows and is built with CMake, Ninja, and LLVM `clang-cl`.
 
-## Build
+## Build & Test
 
 Required tooling:
 
@@ -30,6 +30,7 @@ Supported presets:
 ```powershell
 cmake --preset clang-release
 cmake --build --preset clang-release --parallel
+ctest --preset clang-release --output-on-failure
 ```
 
 To package the release:
@@ -40,37 +41,52 @@ cmake --build --preset clang-release --target package
 
 Build artifacts are placed below `out/`. The optional `AltTabTester` target is enabled with `-DALTTAB_BUILD_TESTER=ON`. Logging is controlled by `ALTTAB_ENABLE_LOGGER`.
 
+CTest runs four native assertion suites: `AltTabLayoutTests`, `AltTabThemeTests`, `AltTabMonitorTests`, and `AltTabBehaviorTests`.
+
 ## Formatting
 
 `clang-format` is configured in `.clang-format`. Apply it with `clang-format -i <file>`. Style is 4-space indentation, a 120-column limit, left pointer alignment, and intentional include ordering.
 
 ## Architecture
 
-Single-process GUI app. Startup flow (`source/AltTab.cpp`): initialize global state -> create a hidden main message window -> install a global low-level keyboard hook -> add the tray icon.
+Single-process GUI app. Startup flow (`source/AltTab.cpp`): acquire single-instance mutex -> initialize COM/global state -> load settings and reconcile startup elevation -> create a hidden main message window -> add the tray icon -> install a global low-level keyboard hook.
 
-- **`AltTab.cpp/h`** - Entry point, global state, keyboard hook, tray icon, and elevation handling. Custom message: `WM_USER_ALTTAB_TRAYICON = WM_APP + 1`.
-- **`AltTabWindow.cpp/h`** - Visible switcher window, list view, rendering, context menu, and tooltips.
-- **`AltTabSettings.cpp/h`** - `AltTabSettings`, INI load/save, defaults, and validation.
-- **`GlobalData.cpp/h`** - Global settings instance (`g_Settings`) and access patterns.
-- **`fuzzywuzzy.cpp/h`** - Fuzzy string matching for window filtering.
-- **`Utils.cpp/h`** - Win32 process, window, and elevation utilities.
-- **`Logger.cpp/h`** - Optional log4cpp wrapper using `LOG(INFO) << ...`.
-- **`AltTab.rc` / `resource.h`** - Dialogs, strings, icons, and version resources.
+- **`source/AltTab.cpp/h`** - Entry point, global state, keyboard hook (`LLKeyboardProc`), tray icon, startup, and elevation handling. Custom message: `WM_USER_ALTTAB_TRAYICON = WM_APP + 1`.
+- **`source/AltTabWindow.cpp/h`** - Switcher controller, window enumeration (`GetAltTabWindows`, `EnumWindowsProc`), UWP/MSIX process and icon resolution, filtering, context menu, tooltips, and foreground activation.
+- **`source/AltTabWindowRenderer.cpp/h`** - GDI rendering for Dock and List layouts and visual resource ownership.
+- **`source/AltTabTheme.cpp/h`** - Appearance modes (`System`, `Light`, `Dark`, `Custom`), system theme/accent/high-contrast detection, DPI metrics, and DWM chrome.
+- **`source/AltTabLayout.cpp/h`** - Layout/position/scale parsing and deterministic Dock geometry.
+- **`source/AltTabMonitor.cpp/h`** - Monitor enumeration, persistent device identities, DPI, and switcher monitor placement.
+- **`source/AltTabMenu.cpp/h`** - RAII owner-drawn native tray and window popup menus.
+- **`source/AltTabSettings.cpp/h`** - `AltTabSettings`, INI load/save/migration, defaults, validation, and Settings dialog.
+- **`source/GlobalData.cpp/h`** - Global settings instance (`g_Settings`) and shared state declarations.
+- **`source/fuzzywuzzy.cpp/h`** - Fuzzy string matching for window filtering.
+- **`source/Utils.cpp/h`** - Win32 process, window, Task Scheduler, single-instance, and elevation utilities.
+- **`source/Logger.cpp/h`** - Optional log4cpp wrapper using `AT_LOG_INFO(...)` / `AT_LOG_ERROR(...)` / `AT_LOG_WARN(...)` / `AT_LOG_DEBUG(...)` / `AT_LOG_TRACE`.
+- **`source/AltTab.rc` / `source/resource.h`** - Dialogs, strings, icons, and version resources.
 
 ## Settings / INI
 
-`AltTabSettings.ini` lives beside the application. Sections include `[SearchString]`, `[ListView]`, `[General]`, `[Hotkeys]`, `[Backtick]`, and `[ProcessExclusions]`. Colors use hexadecimal RGB such as `0xRRGGBB`. The file can be edited manually and reloaded through the tray menu.
+`AltTabSettings.ini` lives beside the application. Sections include `[Appearance]`, `[Hotkeys]`, `[SearchString]`, `[ListView]`, `[General]`, `[MouseHover]`, `[Backtick]`, and `[ProcessExclusions]`. Colors use hexadecimal RGB such as `0xRRGGBB`. The file can be edited manually and reloaded through the tray menu.
 
 - **`SimilarProcessGroups`** groups related executables with `p1.exe/p2.exe|p3.exe/p4.exe` syntax. Alt+Backtick cycles within a group; Alt+Tab spans all windows.
 - **`ProcessExclusions`** hides specified executables.
+- **Appearance & Layout**: `Mode=System|Light|Dark|Custom` (missing legacy key migrates to `Custom`); `SwitcherLayout=Dock|List` (missing legacy key resolves to `List`); `DockPosition=LowerThird|Center`; `DockScale=Default|Small|ExtraSmall`; `SwitcherMonitor=Automatic|<device-id>`.
 
-To add a setting, add its field and default in `AltTabSettings.h`, parse and serialize it in `AltTabSettings.cpp`, extend `IsValid()`, and add a Settings dialog control in `AltTab.rc` when needed.
+To add a setting, add its field and default in `source/AltTabSettings.h`, parse and serialize it in `source/AltTabSettings.cpp`, extend `IsValid()`, add a Settings dialog control in `source/AltTab.rc` when needed, and add test coverage under `tests/`.
+
+## Critical Win32 & Security Invariants
+
+- **UWP activation & icons**: Preserve the multi-step activation fallback in `ActivateWindow()` / `ShowAltTabWindow()` (`SetForegroundWindow` -> foreground-thread `AttachThreadInput` + `BringWindowToTop` -> `SwitchToThisWindow` -> `SendInput` `VK_MENU`) and AUMID/`shell:AppsFolder` icon resolution so UWP apps (Settings, Sticky Notes) switch and render icons properly.
+- **UWP termination safety**: `EnumWindowsProc()` resolves `ApplicationFrameWindow` child PIDs/paths, and `TerminateWindowProcess()` falls back to `WM_CLOSE` instead of terminating `ApplicationFrameHost.exe`.
+- **Non-blocking close & cleanup**: Keep `ATCloseWindow()` asynchronous (`PostMessageW`), open clipboard with `g_hMainWnd`, store custom tooltip text in `g_TooltipText`, clean up tray icons on exit/restart, and never call `DestroyIcon()` on shared `LoadIcon()` handles.
+- **Startup task security**: Update startup tasks in place (`TASK_CREATE_OR_UPDATE`) with `ALTTAB_TASK_SECURITY_DESCRIPTOR` (no `Everyone` ACE) and keep startup queries read-only.
 
 ## Conventions
 
-- Strings use `wchar_t`, `std::wstring`, and wide Win32 APIs.
+- Strings use `wchar_t`, `std::wstring`, and wide Win32 APIs (`std::towlower`/`std::towupper` for wide case folding; cast `char` to `unsigned char` before `std::tolower`).
 - Global variables use the `g_` prefix.
-- Windows handles use `h`/`m_h` prefixes; members use `m_`.
+- Windows handles use `h`/`m_h` prefixes; members use `m_` or trailing `_` in newer classes.
 
 ## Versioning and Packaging
 
@@ -79,4 +95,5 @@ To add a setting, add its field and default in `AltTabSettings.h`, parse and ser
 ## Known Limitations
 
 - Hotkeys do not reach an elevated foreground app unless AltTab itself runs elevated.
-- Multi-monitor support is not implemented.
+- The switcher opens on the foreground window's monitor by default, or on a fixed monitor selected in Settings; it does not span or combine monitors.
+- Some highlight colors are configurable only through the INI file.
